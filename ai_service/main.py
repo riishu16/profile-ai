@@ -2,7 +2,7 @@ import os
 import re
 import json
 from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache
+
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -76,7 +76,7 @@ match_schema = MatchResult.model_json_schema()
 # ---------------------------------------------------------------
 # Helper: LLM call that returns JSON
 # ---------------------------------------------------------------
-def ask_llm_json(messages):
+def ask_llm_json(messages, effort="low"):
     last_error = None
 
     # Try twice: sometimes the model returns broken JSON
@@ -86,9 +86,9 @@ def ask_llm_json(messages):
             messages=messages,
             response_format={"type": "json_object"},
             temperature=0,  # same input -> (almost) same output
-            # "low" reasoning = much faster answers for simple extraction tasks.
+            # Reasoning effort: "low" is fast, "medium" is more careful.
             # Sent through extra_body so it works with any groq package version.
-            extra_body={"reasoning_effort": "low"},
+            extra_body={"reasoning_effort": effort},
         )
         try:
             return json.loads(response.choices[0].message.content)
@@ -110,25 +110,67 @@ structured information from them.
 Return ONLY valid JSON matching this schema:
 
 {jobd_schema}
+
+How to fill each field:
+- role: the job title.
+- required_skills: every programming language, tool, technology, framework,
+  database and technical concept the job asks for. Look under headings like
+  "Required Skills", "Requirements", "Qualifications", "What you need" and also
+  inside the responsibilities. Put each skill in its own item.
+  Example: "Java, C++ or Python" becomes ["Java", "C++", "Python"].
+  Example: "DSA and Problem Solving" becomes ["DSA", "Problem Solving"].
+- preferred_skills: skills marked as preferred, good to have or a plus.
+- minimum_experience: number of years as a number. Example: "2+ years" becomes 2.
+  If no experience is mentioned, return null.
+- education_requirements: degrees or fields asked for.
+- responsibilities: the main duties of the job.
+
 IMPORTANT:
 Do NOT return the schema itself.
 Do NOT return fields like "properties", "title" or "type".
 Fill the schema with actual information extracted from the job description.
-
-If minimum experience is not mentioned, return null.
-If information for a list is missing, return an empty list.
-Do not invent information.
+Do not invent information that is not in the text.
 """
 
+# Cache: in recruiter mode the same JD is reused for every resume.
+# Only good results are cached (a result with no skills is never stored).
+_job_cache: dict[str, JobD] = {}
 
-@lru_cache(maxsize=64)
+
 def parse_job(jd_text: str) -> JobD:
-    # Cached: in recruiter mode the same JD is reused for every resume
+    if jd_text in _job_cache:
+        return _job_cache[jd_text]
+
     messages = [
         {"role": "system", "content": JOB_SYSTEM_PROMPT},
         {"role": "user", "content": f"Analyze the following job description:\n\n{jd_text}"},
     ]
-    return JobD(**ask_llm_json(messages))
+    job = JobD(**ask_llm_json(messages))
+
+    # Almost every job description mentions skills. If none were found, try again
+    # with more careful reasoning and a direct reminder.
+    if not job.required_skills and not job.preferred_skills:
+        print("[parse_job] no skills found, retrying with more effort", flush=True)
+        retry_messages = [
+            {"role": "system", "content": JOB_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": (
+                    "A first attempt found no skills, but this job description almost "
+                    "certainly mentions skills, tools or technologies. Read it again "
+                    "carefully and return the full JSON with the skills filled in.\n\n"
+                    f"{jd_text}"
+                ),
+            },
+        ]
+        job = JobD(**ask_llm_json(retry_messages, effort="medium"))
+
+    if job.required_skills or job.preferred_skills:
+        if len(_job_cache) >= 64:
+            _job_cache.pop(next(iter(_job_cache)))  # drop the oldest entry
+        _job_cache[jd_text] = job
+
+    return job
 
 
 # ---------------------------------------------------------------
@@ -180,14 +222,17 @@ def parse_resume(resume_text: str) -> Resume:
 # ---------------------------------------------------------------
 # 3) Match score
 # ---------------------------------------------------------------
-def final_score(job: JobD, resume: Resume) -> MatchResult:
+def final_score(job: JobD, resume: Resume, jd_text: str) -> MatchResult:
     prompt = f"""
     You are an HR recruiter.
 
     Compare the candidate's resume with the job description.
 
-    JOB DESCRIPTION:
+    JOB DESCRIPTION (structured summary):
     {job.model_dump_json(indent=2)}
+
+    JOB DESCRIPTION (original text, the source of truth for skills and experience):
+    {jd_text[:6000]}
 
     CANDIDATE RESUME:
     {resume.model_dump_json(indent=2)}
@@ -199,19 +244,18 @@ def final_score(job: JobD, resume: Resume) -> MatchResult:
     Do NOT return the schema itself. Fill it with real values:
 
     - score: overall match percentage from 0 to 100
-    - matching_skills: skills from the job's required and preferred skills that the
-      candidate has (look at skills, projects, experiences and certifications)
-    - missing_skills: skills from the job's required and preferred skills that the
-      candidate does not have
-    - experience_met: true if the experience requirement is met, else false
+    - matching_skills: skills the job asks for (required and preferred) that the
+      candidate has. Look at skills, projects, experiences and certifications.
+    - missing_skills: skills the job asks for that the candidate does not have
+    - experience_met: true if the experience requirement is met. If the job states
+      no experience requirement, return true.
     - verdict: a short final verdict (2-3 sentences)
 
     Rules:
-    - Every skill listed in the job's required_skills must appear in EITHER
-      matching_skills OR missing_skills. Do not leave both lists empty when the
-      job lists skills.
+    - Every skill the job asks for must appear in EITHER matching_skills OR
+      missing_skills. Never leave both lists empty when the job lists skills.
     - The score must agree with the two lists. Many missing required skills means a
-      lower score.
+      lower score. Do not give 100 unless every required skill is matched.
     - Be honest and do not invent information.
     """
     messages = [{"role": "user", "content": prompt}]
@@ -291,6 +335,7 @@ def health():
 @app.post("/analyze")
 def analyze(resume: UploadFile = File(...), job_description: str = Form(...)):
     ext = Path(resume.filename or "").suffix.lower()
+    jd_text = job_description.strip()
 
     try:
         if ext == ".pdf":
@@ -305,30 +350,36 @@ def analyze(resume: UploadFile = File(...), job_description: str = Form(...)):
     if not text.strip():
         return {"error": "No text found in the resume (it may be a scanned or image PDF)."}
 
-    print(f"[analyze] file={resume.filename} resume_chars={len(text)}", flush=True)
+    print(f"[analyze] file={resume.filename} resume_chars={len(text)} jd_chars={len(jd_text)}", flush=True)
 
     try:
         # The job and the resume do not depend on each other,
         # so both are parsed at the same time (saves one full AI call of waiting).
         with ThreadPoolExecutor(max_workers=2) as pool:
-            job_future = pool.submit(parse_job, job_description.strip())
+            job_future = pool.submit(parse_job, jd_text)
             resume_future = pool.submit(parse_resume, text)
             job = job_future.result()
             parsed = resume_future.result()
 
-        # Debug logs (visible in the Render logs)
+        # Debug logs (visible in this terminal and in the Render logs)
         print(f"[analyze] job role={job.role!r} required_skills={job.required_skills}", flush=True)
+        print(f"[analyze] job min_experience={job.minimum_experience}", flush=True)
         print(f"[analyze] resume name={parsed.name!r} skills={parsed.skills}", flush=True)
 
         # If nothing useful was found in the resume, do not invent a score
         if not parsed.skills and not parsed.projects and not parsed.experiences:
             return {"error": "Could not find skills or experience in this resume. Try a text-based PDF or a DOCX file."}
 
-        result = final_score(job, parsed)
+        result = final_score(job, parsed, jd_text)
         print(
-            f"[analyze] score={result.score} matching={len(result.matching_skills)} missing={len(result.missing_skills)}",
+            f"[analyze] score={result.score} matching={result.matching_skills} missing={result.missing_skills}",
             flush=True,
         )
+
+        # Still no skills anywhere: the score cannot be trusted, so show an error instead
+        if not result.matching_skills and not result.missing_skills:
+            return {"error": "The AI could not find any skills in this job description. Please paste the full job description, including its skills or requirements."}
+
     except Exception as e:
         return {"error": f"AI processing failed: {e}"}
 
