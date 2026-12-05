@@ -1,5 +1,7 @@
 import os
+import re
 import json
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 
@@ -58,7 +60,6 @@ class Resume(BaseModel):
     certifications: list[str] = []
 
 
-# details: dict hata ke fixed fields, taaki frontend me easily dikha sako
 class MatchResult(BaseModel):
     score: float
     matching_skills: list[str]
@@ -73,19 +74,32 @@ match_schema = MatchResult.model_json_schema()
 
 
 # ---------------------------------------------------------------
-# Helper: LLM call jo JSON return kare
+# Helper: LLM call that returns JSON
 # ---------------------------------------------------------------
 def ask_llm_json(messages):
-    response = client.chat.completions.create(
-        model=model,
-        messages=messages,
-        response_format={"type": "json_object"},
-    )
-    return json.loads(response.choices[0].message.content)
+    last_error = None
+
+    # Try twice: sometimes the model returns broken JSON
+    for _ in range(2):
+        response = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            response_format={"type": "json_object"},
+            temperature=0,  # same input -> (almost) same output
+            # "low" reasoning = much faster answers for simple extraction tasks.
+            # Sent through extra_body so it works with any groq package version.
+            extra_body={"reasoning_effort": "low"},
+        )
+        try:
+            return json.loads(response.choices[0].message.content)
+        except (json.JSONDecodeError, TypeError) as e:
+            last_error = e
+
+    raise ValueError(f"AI returned invalid JSON: {last_error}")
 
 
 # ---------------------------------------------------------------
-# 1) Job description parse karna
+# 1) Parse the job description
 # ---------------------------------------------------------------
 JOB_SYSTEM_PROMPT = f"""
 You are an expert HR assistant.
@@ -109,7 +123,7 @@ Do not invent information.
 
 @lru_cache(maxsize=64)
 def parse_job(jd_text: str) -> JobD:
-    # lru_cache: HR mode me same JD ke liye baar baar LLM call nahi hogi
+    # Cached: in recruiter mode the same JD is reused for every resume
     messages = [
         {"role": "system", "content": JOB_SYSTEM_PROMPT},
         {"role": "user", "content": f"Analyze the following job description:\n\n{jd_text}"},
@@ -118,7 +132,7 @@ def parse_job(jd_text: str) -> JobD:
 
 
 # ---------------------------------------------------------------
-# 2) Resume parse karna
+# 2) Parse the resume
 # ---------------------------------------------------------------
 RESUME_SYSTEM_PROMPT = f"""
 You are an expert resume parser.
@@ -164,7 +178,7 @@ def parse_resume(resume_text: str) -> Resume:
 
 
 # ---------------------------------------------------------------
-# 3) Match score nikalna
+# 3) Match score
 # ---------------------------------------------------------------
 def final_score(job: JobD, resume: Resume) -> MatchResult:
     prompt = f"""
@@ -185,22 +199,51 @@ def final_score(job: JobD, resume: Resume) -> MatchResult:
     Do NOT return the schema itself. Fill it with real values:
 
     - score: overall match percentage from 0 to 100
-    - matching_skills: skills the candidate has that the job needs
-    - missing_skills: important skills the job needs that the candidate lacks
+    - matching_skills: skills from the job's required and preferred skills that the
+      candidate has (look at skills, projects, experiences and certifications)
+    - missing_skills: skills from the job's required and preferred skills that the
+      candidate does not have
     - experience_met: true if the experience requirement is met, else false
     - verdict: a short final verdict (2-3 sentences)
 
-    Be honest and do not invent information.
+    Rules:
+    - Every skill listed in the job's required_skills must appear in EITHER
+      matching_skills OR missing_skills. Do not leave both lists empty when the
+      job lists skills.
+    - The score must agree with the two lists. Many missing required skills means a
+      lower score.
+    - Be honest and do not invent information.
     """
     messages = [{"role": "user", "content": prompt}]
     result = MatchResult(**ask_llm_json(messages))
-    result.score = max(0.0, min(100.0, result.score))  # 0-100 ke beech rakho
+
+    # Keep the score between 0 and 100
+    result.score = max(0.0, min(100.0, result.score))
+
+    # Safety net: if the AI returned empty skill lists, build them in code
+    if not result.matching_skills and not result.missing_skills and job.required_skills:
+        result.matching_skills, result.missing_skills = fallback_skill_lists(job, resume)
+
     return result
+
+
+def fallback_skill_lists(job: JobD, resume: Resume):
+    """Compare the job's required skills with the whole resume (whole-word match)."""
+    parts = [*resume.skills, *resume.projects, *resume.certifications, *resume.education]
+    for exp in resume.experiences:
+        parts.append(exp.description or "")
+        parts.extend(exp.skills_used)
+    blob = " ".join(str(p) for p in parts).lower()
+
+    matching, missing = [], []
+    for skill in job.required_skills:
+        pattern = r"(?<![a-z0-9+#])" + re.escape(skill.strip().lower()) + r"(?![a-z0-9+#])"
+        (matching if re.search(pattern, blob) else missing).append(skill)
+    return matching, missing
 
 
 # ---------------------------------------------------------------
 # File readers (PDF / DOCX)
-# file path ya file-like object, dono chalte hain
 # ---------------------------------------------------------------
 def read_pdf(file):
     reader = PdfReader(file)
@@ -257,15 +300,35 @@ def analyze(resume: UploadFile = File(...), job_description: str = Form(...)):
         else:
             return {"error": "Only PDF or DOCX allowed"}
     except Exception:
-        return {"error": "Resume file read nahi ho paayi (corrupt ya protected ho sakti hai)"}
+        return {"error": "Could not read the resume file (it may be corrupt or protected)."}
 
     if not text.strip():
-        return {"error": "Resume me text nahi mila (scanned/image PDF ho sakta hai)"}
+        return {"error": "No text found in the resume (it may be a scanned or image PDF)."}
+
+    print(f"[analyze] file={resume.filename} resume_chars={len(text)}", flush=True)
 
     try:
-        job = parse_job(job_description.strip())
-        parsed = parse_resume(text)
+        # The job and the resume do not depend on each other,
+        # so both are parsed at the same time (saves one full AI call of waiting).
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            job_future = pool.submit(parse_job, job_description.strip())
+            resume_future = pool.submit(parse_resume, text)
+            job = job_future.result()
+            parsed = resume_future.result()
+
+        # Debug logs (visible in the Render logs)
+        print(f"[analyze] job role={job.role!r} required_skills={job.required_skills}", flush=True)
+        print(f"[analyze] resume name={parsed.name!r} skills={parsed.skills}", flush=True)
+
+        # If nothing useful was found in the resume, do not invent a score
+        if not parsed.skills and not parsed.projects and not parsed.experiences:
+            return {"error": "Could not find skills or experience in this resume. Try a text-based PDF or a DOCX file."}
+
         result = final_score(job, parsed)
+        print(
+            f"[analyze] score={result.score} matching={len(result.matching_skills)} missing={len(result.missing_skills)}",
+            flush=True,
+        )
     except Exception as e:
         return {"error": f"AI processing failed: {e}"}
 
