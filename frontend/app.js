@@ -236,6 +236,8 @@ function normalize(raw, id) {
     verdict: raw.verdict || "",
     error: raw.error || "",
     date: raw.createdAt || "",
+    dbId: raw.id ?? raw._id ?? "",
+    shortlisted: Boolean(raw.shortlisted),
     rank: null,
   };
 }
@@ -611,7 +613,7 @@ async function analyze() {
   setLoading(true, state.files.length);
 
   try {
-    const response = await fetch(API_BASE + endpoint, { method: "POST", body: formData });
+    const response = await apiFetch(endpoint, { method: "POST", body: formData });
     const data = await response.json();
 
     if (!response.ok || (data.error && !Array.isArray(data))) {
@@ -1018,6 +1020,7 @@ function toggleStar(id) {
   if (!hr) return;
   if (hr.shortlist.has(id)) hr.shortlist.delete(id);
   else hr.shortlist.add(id);
+  saveStar(hr.items.find((item) => item.id === id), hr.shortlist.has(id));
   updateRows();
   if (state.drawer && state.drawer.src === "hr" && state.drawer.id === id) renderDrawer();
 }
@@ -1125,7 +1128,7 @@ async function loadHistory() {
   renderHistory();
 
   try {
-    const response = await fetch(API_BASE + "/history");
+    const response = await apiFetch("/history");
     if (!response.ok) throw new Error("bad response");
     const data = await response.json();
     state.history.items = data.map((raw, index) => normalize(raw, index));
@@ -1166,7 +1169,7 @@ function renderHistory() {
           <span class="cand">
             ${avatarHtml(item.name)}
             <span class="cand__text">
-              <span class="cand__name" style="display:block">${esc(item.name)}</span>
+              <span class="cand__name" style="display:block">${item.shortlisted ? "★ " : ""}${esc(item.name)}</span>
               <span class="cand__sub" style="display:block">${esc(item.role || "Analysis")}</span>
             </span>
           </span>
@@ -1298,3 +1301,140 @@ el.viewResults.innerHTML = emptyStateHtml(
 setMode("candidate");
 updateCount();
 updateHeader();
+
+
+/* ==========================================================
+   12. LOGIN
+   ========================================================== */
+function getToken() {
+  try { return localStorage.getItem("profile-ai-token"); } catch (e) { return null; }
+}
+
+// fetch() + login token
+async function apiFetch(path, options = {}) {
+  const headers = { ...options.headers, Authorization: `Bearer ${getToken()}` };
+  const response = await fetch(API_BASE + path, { ...options, headers });
+  if (response.status === 401) logout();
+  return response;
+}
+
+async function saveStar(item, shortlisted) {
+  if (!item?.dbId) return showToast("This result is not saved");
+  try {
+    const res = await apiFetch(`/analysis/${item.dbId}/shortlist`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shortlisted }),
+    });
+    if (!res.ok) throw new Error();
+  } catch (e) {
+    showToast("Could not save shortlist");
+  }
+}
+
+function logout() {
+  localStorage.removeItem("profile-ai-token");
+  location.reload(); // also clears the previous user's data from memory
+}
+
+function showLogin() {
+  const modes = {
+    login:    { title: "Log in to your account", button: "Log in" },
+    register: { title: "Create a new account", button: "Create account" },
+    forgot:   { title: "Forgot password", button: "Send code" },
+    reset:    { title: "Set a new password", button: "Reset password" },
+  };
+  let mode = "login";
+
+  const box = document.createElement("div");
+  box.style.cssText = "position:fixed;inset:0;z-index:999;display:flex;align-items:center;justify-content:center;padding:16px;overflow:auto;background:rgba(10,12,20,.85)";
+  box.innerHTML = `
+    <form class="card" style="width:100%;max-width:340px;display:flex;flex-direction:column;gap:12px;padding:24px;margin:auto">
+      <h2 data-title></h2>
+      <input class="input" name="email" type="email" placeholder="Email" autocomplete="email" required />
+      <input class="input" name="code" inputmode="numeric" maxlength="6" placeholder="6-digit code from email" />
+      <input class="input" name="password" type="password" minlength="8" />
+      <label data-show><input type="checkbox" name="show" /> Show password</label>
+      <p class="muted" role="alert"></p>
+      <button class="btn btn--primary" data-submit></button>
+      <button class="btn" type="button" data-go="forgot">Forgot password?</button>
+      <button class="btn" type="button" data-go="register">New user? Create account</button>
+      <button class="btn" type="button" data-go="login">Back to log in</button>
+    </form>`;
+  document.body.appendChild(box);
+
+  const form = box.querySelector("form");
+  const { email, code, password, show } = form.elements;
+  const message = form.querySelector("[role=alert]");
+  const submit = form.querySelector("[data-submit]");
+
+  function setMode(next, note = "") {
+    mode = next;
+    form.querySelector("[data-title]").textContent = modes[mode].title;
+    submit.textContent = modes[mode].button;
+    message.textContent = note;
+
+    const usesPassword = mode !== "forgot";
+    password.hidden = !usesPassword;
+    password.required = usesPassword;
+    password.disabled = !usesPassword;
+    password.value = "";
+    password.type = "password";
+    show.checked = false;
+    password.placeholder = mode === "login" ? "Password" : "New password (8+ characters)";
+    password.autocomplete = mode === "login" ? "current-password" : "new-password";
+    form.querySelector("[data-show]").style.display = usesPassword ? "" : "none";
+
+    code.hidden = code.disabled = mode !== "reset";
+    code.required = mode === "reset";
+    code.value = "";
+
+    const visible = {
+      forgot: mode === "login",
+      register: mode === "login",
+      login: mode !== "login",
+    };
+    form.querySelectorAll("[data-go]").forEach((b) => (b.style.display = visible[b.dataset.go] ? "" : "none"));
+  }
+
+  show.addEventListener("change", () => (password.type = show.checked ? "text" : "password"));
+  form.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.go)));
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const current = mode;
+    submit.disabled = true;
+    message.textContent = "Please wait...";
+    try {
+      const res = await fetch(`${API_BASE}/${current}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: email.value, password: password.value, code: code.value }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+      if (current === "forgot") return setMode("reset", data.message);
+      localStorage.setItem("profile-ai-token", data.token);
+      box.remove();
+      addLogoutButton();
+    } catch (e) {
+      message.textContent = e.message;
+    } finally {
+      submit.disabled = false;
+    }
+  });
+
+  setMode("login");
+}
+
+function addLogoutButton() {
+  const button = document.createElement("button");
+  button.className = "nav-item";
+  button.type = "button";
+  button.textContent = "Log out";
+  button.addEventListener("click", logout);
+  el.themeToggle.after(button);
+}
+
+if (getToken()) addLogoutButton();
+else showLogin();
